@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rls:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: relaydesk
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d relaydesk"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      ADMIN_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/relaydesk
+      APP_DATABASE_URL: postgres://relaydesk_app:relaydesk_app@127.0.0.1:5432/relaydesk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Apply schema
+        env:
+          PGPASSWORD: postgres
+        run: psql -h 127.0.0.1 -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f sql/001_init.sql
+      - name: Install dependencies
+        run: npm ci
+      - name: Run RLS tests
+        run: npm test
