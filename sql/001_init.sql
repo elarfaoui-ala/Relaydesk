@@ -4,8 +4,8 @@
 -- run as the database owner. Every tenant table uses FORCE ROW LEVEL SECURITY,
 -- and the application role has SELECT only: no direct writes yet.
 --
--- This slice proves fail-closed reads and constraints. Membership write RPCs
--- (create organization, invite, accept) are the next slice.
+-- This slice proves fail-closed reads and constraints. See
+-- 002_membership_write_rpcs.sql for the narrow write RPCs.
 
 DO $$
 BEGIN

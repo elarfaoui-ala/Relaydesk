@@ -19,6 +19,8 @@ const app = new Client({
 const ids = {
   alice: "11111111-1111-1111-1111-111111111111",
   bob: "22222222-2222-2222-2222-222222222222",
+  carol: "33333333-3333-3333-3333-333333333333",
+  dave: "44444444-4444-4444-4444-444444444444",
   orgA: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
   orgB: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
 };
@@ -56,8 +58,10 @@ test.before(async () => {
   await admin.query(
     `INSERT INTO users (id, email, full_name) VALUES
       ($1, 'alice@example.com', 'Alice'),
-      ($2, 'bob@example.com', 'Bob')`,
-    [ids.alice, ids.bob],
+      ($2, 'bob@example.com', 'Bob'),
+      ($3, 'carol@example.com', 'Carol'),
+      ($4, 'dave@example.com', 'Dave')`,
+    [ids.alice, ids.bob, ids.carol, ids.dave],
   );
   await admin.query(
     `INSERT INTO organizations (id, name, created_by) VALUES
@@ -68,9 +72,10 @@ test.before(async () => {
   await admin.query(
     `INSERT INTO memberships (organization_id, user_id, role, status, accepted_at) VALUES
       ($1, $3, 'owner', 'active', now()),
+      ($1, $5, 'admin', 'active', now()),
       ($2, $4, 'owner', 'active', now()),
       ($2, $3, 'member', 'invited', NULL)`,
-    [ids.orgA, ids.orgB, ids.alice, ids.bob],
+    [ids.orgA, ids.orgB, ids.alice, ids.bob, ids.carol],
   );
 });
 
@@ -136,5 +141,193 @@ test("duplicate membership is rejected by constraint", async () => {
       [ids.orgA, ids.alice],
     ),
     expectErrorCode("23505"),
+  );
+});
+
+test("create_organization makes the creator an active owner visible only to them", async () => {
+  const created = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT create_organization($1) AS id", ["Dave's Org"]),
+  );
+  const orgId = created.rows[0].id;
+
+  const org = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT name, created_by FROM organizations WHERE id = $1", [orgId]),
+  );
+  assert.deepEqual(org.rows, [{ name: "Dave's Org", created_by: ids.dave }]);
+
+  const membership = await asUser(app, ids.dave, (c) =>
+    c.query(
+      "SELECT organization_id, role, status, accepted_at FROM memberships WHERE organization_id = $1",
+      [orgId],
+    ),
+  );
+  assert.equal(membership.rows.length, 1);
+  assert.equal(membership.rows[0].role, "owner");
+  assert.equal(membership.rows[0].status, "active");
+  assert.ok(membership.rows[0].accepted_at);
+
+  const otherView = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [orgId]),
+  );
+  assert.equal(otherView.rowCount, 0);
+});
+
+test("create_organization rejects missing identity or blank name", async () => {
+  await assert.rejects(
+    asUser(app, null, (c) => c.query("SELECT create_organization('No Identity')")),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) => c.query("SELECT create_organization('   ')")),
+    expectErrorCode("22023"),
+  );
+});
+
+test("owner can invite by email; invitation grants no organization access", async () => {
+  const invited = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT invite_member($1, $2, 'member') AS id", [ids.orgA, "bob@example.com"]),
+  );
+  const membershipId = invited.rows[0].id;
+  assert.ok(membershipId);
+
+  const membership = await asUser(app, ids.bob, (c) =>
+    c.query("SELECT role, status, accepted_at FROM memberships WHERE id = $1", [membershipId]),
+  );
+  assert.deepEqual(membership.rows, [{ role: "member", status: "invited", accepted_at: null }]);
+
+  const orgs = await asUser(app, ids.bob, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [ids.orgA]),
+  );
+  assert.equal(orgs.rowCount, 0);
+});
+
+test("only active owners can invite, and nobody can invite an owner", async () => {
+  // Carol is an active admin, not an owner.
+  await assert.rejects(
+    asUser(app, ids.carol, (c) =>
+      c.query("SELECT invite_member($1, 'dave@example.com', 'member')", [ids.orgA]),
+    ),
+    expectErrorCode("42501"),
+  );
+  // Alice is only invited to Org B.
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT invite_member($1, 'dave@example.com', 'member')", [ids.orgB]),
+    ),
+    expectErrorCode("42501"),
+  );
+  // Bob owns Org B, not Org A.
+  await assert.rejects(
+    asUser(app, ids.bob, (c) =>
+      c.query("SELECT invite_member($1, 'dave@example.com', 'member')", [ids.orgA]),
+    ),
+    expectErrorCode("42501"),
+  );
+  // Owner cannot create another owner via invitation.
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT invite_member($1, 'dave@example.com', 'owner')", [ids.orgA]),
+    ),
+    expectErrorCode("22023"),
+  );
+});
+
+test("invalid invitations are rejected", async () => {
+  await assert.rejects(
+    asUser(app, null, (c) =>
+      c.query("SELECT invite_member($1, 'dave@example.com', 'member')", [ids.orgA]),
+    ),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT invite_member($1, 'nobody@example.com', 'member')", [ids.orgA]),
+    ),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT invite_member($1, 'dave@example.com', 'superadmin')", [ids.orgA]),
+    ),
+    expectErrorCode("22023"),
+  );
+  // Duplicate invitation / existing active membership violates the unique constraint.
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT invite_member($1, 'alice@example.com', 'member')", [ids.orgA]),
+    ),
+    expectErrorCode("23505"),
+  );
+});
+
+test("accept_invitation is own-only and grants organization access exactly once", async () => {
+  const invited = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT invite_member($1, 'dave@example.com', 'admin') AS id", [ids.orgA]),
+  );
+  const membershipId = invited.rows[0].id;
+
+  // Another user cannot accept Dave's invitation.
+  await assert.rejects(
+    asUser(app, ids.bob, (c) => c.query("SELECT accept_invitation($1)", [membershipId])),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, null, (c) => c.query("SELECT accept_invitation($1)", [membershipId])),
+    expectErrorCode("42501"),
+  );
+
+  const before = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [ids.orgA]),
+  );
+  assert.equal(before.rowCount, 0);
+
+  await asUser(app, ids.dave, (c) => c.query("SELECT accept_invitation($1)", [membershipId]));
+
+  const after = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [ids.orgA]),
+  );
+  assert.equal(after.rowCount, 1);
+
+  const membership = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT role, status, accepted_at FROM memberships WHERE id = $1", [membershipId]),
+  );
+  assert.equal(membership.rows[0].role, "admin");
+  assert.equal(membership.rows[0].status, "active");
+  assert.ok(membership.rows[0].accepted_at);
+
+  // Replay or accepting an already-active/missing membership is rejected.
+  await assert.rejects(
+    asUser(app, ids.dave, (c) => c.query("SELECT accept_invitation($1)", [membershipId])),
+    expectErrorCode("22023"),
+  );
+  const aliceMembership = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT id FROM memberships WHERE organization_id = $1", [ids.orgA]),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT accept_invitation($1)", [aliceMembership.rows[0].id]),
+    ),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, ids.dave, (c) =>
+      c.query("SELECT accept_invitation('99999999-9999-9999-9999-999999999999')"),
+    ),
+    expectErrorCode("22023"),
+  );
+});
+
+test("direct writes remain denied after adding write RPCs", async () => {
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("INSERT INTO organizations (name, created_by) VALUES ('Sneaky', $1)", [ids.alice]),
+    ),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.carol, (c) =>
+      c.query("UPDATE memberships SET role = 'owner' WHERE organization_id = $1", [ids.orgA]),
+    ),
+    expectErrorCode("42501"),
   );
 });
