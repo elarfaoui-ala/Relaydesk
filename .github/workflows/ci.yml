@@ -37,5 +37,5 @@ jobs:
         run: psql -h 127.0.0.1 -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f sql/001_init.sql -f sql/002_membership_write_rpcs.sql -f sql/003_role_boundaries_audit.sql
       - name: Install dependencies
         run: npm ci
-      - name: Run RLS tests
+      - name: Run RLS, RPC, and API tests
         run: npm test
