@@ -51,9 +51,8 @@ test.before(async () => {
   await admin.connect();
   await app.connect();
 
-  await admin.query("DELETE FROM memberships");
-  await admin.query("DELETE FROM organizations");
-  await admin.query("DELETE FROM users");
+  // TRUNCATE avoids row-level DELETE triggers on the append-only audit log.
+  await admin.query("TRUNCATE organization_audit_log, memberships, organizations, users CASCADE");
 
   await admin.query(
     `INSERT INTO users (id, email, full_name) VALUES
@@ -114,7 +113,7 @@ test("user sees only their own memberships (including invited)", async () => {
 });
 
 test("missing identity context fails closed", async () => {
-  for (const table of ["users", "organizations", "memberships"]) {
+  for (const table of ["users", "organizations", "memberships", "organization_audit_log"]) {
     const rows = await asUser(app, null, (c) => c.query(`SELECT id FROM ${table}`));
     assert.equal(rows.rowCount, 0, `${table} should leak no rows without an identity`);
   }
@@ -330,4 +329,325 @@ test("direct writes remain denied after adding write RPCs", async () => {
     ),
     expectErrorCode("42501"),
   );
+});
+
+async function createOrgAs(userId, name) {
+  const res = await asUser(app, userId, (c) =>
+    c.query("SELECT create_organization($1) AS id", [name]),
+  );
+  return res.rows[0].id;
+}
+
+async function inviteAs(ownerId, orgId, email, role) {
+  const res = await asUser(app, ownerId, (c) =>
+    c.query("SELECT invite_member($1, $2, $3) AS id", [orgId, email, role]),
+  );
+  return res.rows[0].id;
+}
+
+async function auditActions(userId, orgId) {
+  const rows = await asUser(app, userId, (c) =>
+    c.query(
+      "SELECT action FROM organization_audit_log WHERE organization_id = $1 ORDER BY created_at, id",
+      [orgId],
+    ),
+  );
+  return rows.rows.map((r) => r.action);
+}
+
+test("audit log records lifecycle events and is visible only to active members", async () => {
+  const orgId = await createOrgAs(ids.alice, "Lifecycle Org");
+  const inviteId = await inviteAs(ids.alice, orgId, "bob@example.com", "member");
+
+  // Invited (not yet active) Bob cannot read the org audit log.
+  assert.deepEqual(await auditActions(ids.bob, orgId), []);
+  assert.deepEqual(await auditActions(ids.carol, orgId), []);
+  assert.deepEqual(await auditActions(ids.alice, orgId), [
+    "organization_created",
+    "member_invited",
+  ]);
+
+  await asUser(app, ids.bob, (c) => c.query("SELECT accept_invitation($1)", [inviteId]));
+  assert.deepEqual(await auditActions(ids.bob, orgId), [
+    "organization_created",
+    "member_invited",
+    "invitation_accepted",
+  ]);
+
+  const rows = await asUser(app, ids.alice, (c) =>
+    c.query(
+      "SELECT action, actor_user_id, subject_user_id, details FROM organization_audit_log WHERE organization_id = $1 ORDER BY created_at, id",
+      [orgId],
+    ),
+  );
+  assert.deepEqual(rows.rows[0], {
+    action: "organization_created",
+    actor_user_id: ids.alice,
+    subject_user_id: ids.alice,
+    details: { name: "Lifecycle Org" },
+  });
+  assert.deepEqual(rows.rows[1], {
+    action: "member_invited",
+    actor_user_id: ids.alice,
+    subject_user_id: ids.bob,
+    details: { role: "member" },
+  });
+  assert.deepEqual(rows.rows[2], {
+    action: "invitation_accepted",
+    actor_user_id: ids.bob,
+    subject_user_id: ids.bob,
+    details: { role: "member" },
+  });
+});
+
+test("audit log is append-only even for the table owner and SELECT-only for the app role", async () => {
+  const orgId = await createOrgAs(ids.alice, "Append Only Org");
+  const before = await admin.query("SELECT count(*)::int AS n FROM organization_audit_log WHERE organization_id = $1", [orgId]);
+  assert.equal(before.rows[0].n, 1);
+
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query(
+        "INSERT INTO organization_audit_log (organization_id, actor_user_id, action, subject_user_id) VALUES ($1, $2, 'member_revoked', $2)",
+        [orgId, ids.alice],
+      ),
+    ),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("UPDATE organization_audit_log SET action = 'member_revoked' WHERE organization_id = $1", [orgId]),
+    ),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("DELETE FROM organization_audit_log WHERE organization_id = $1", [orgId]),
+    ),
+    expectErrorCode("42501"),
+  );
+
+  // Append-only trigger blocks UPDATE and DELETE even for a superuser bypassing RLS.
+  await assert.rejects(
+    admin.query("UPDATE organization_audit_log SET action = 'member_revoked' WHERE organization_id = $1", [orgId]),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    admin.query("DELETE FROM organization_audit_log WHERE organization_id = $1", [orgId]),
+    expectErrorCode("42501"),
+  );
+
+  const after = await admin.query("SELECT action FROM organization_audit_log WHERE organization_id = $1", [orgId]);
+  assert.deepEqual(after.rows, [{ action: "organization_created" }]);
+});
+
+test("change_membership_role enforces owner-only admin/member transitions and audits them", async () => {
+  const orgId = await createOrgAs(ids.alice, "Role Boundaries Org");
+  await inviteAs(ids.alice, orgId, "carol@example.com", "member");
+  const carolMembership = (await admin.query("SELECT id FROM memberships WHERE organization_id = $1 AND user_id = $2", [orgId, ids.carol])).rows[0].id;
+  await asUser(app, ids.carol, (c) => c.query("SELECT accept_invitation($1)", [carolMembership]));
+
+  await inviteAs(ids.alice, orgId, "dave@example.com", "member");
+  const daveMembership = (await admin.query("SELECT id FROM memberships WHERE organization_id = $1 AND user_id = $2", [orgId, ids.dave])).rows[0].id;
+  await asUser(app, ids.dave, (c) => c.query("SELECT accept_invitation($1)", [daveMembership]));
+
+  // Owner promotes member -> admin.
+  await asUser(app, ids.alice, (c) =>
+    c.query("SELECT change_membership_role($1, $2, 'admin')", [orgId, ids.carol]),
+  );
+  const role = await asUser(app, ids.carol, (c) =>
+    c.query("SELECT role FROM memberships WHERE organization_id = $1", [orgId]),
+  );
+  assert.equal(role.rows[0].role, "admin");
+
+  // Audit row records exact before/after role.
+  const audit = await asUser(app, ids.alice, (c) =>
+    c.query(
+      "SELECT actor_user_id, subject_user_id, details FROM organization_audit_log WHERE organization_id = $1 AND action = 'member_role_changed'",
+      [orgId],
+    ),
+  );
+  assert.deepEqual(audit.rows, [
+    {
+      actor_user_id: ids.alice,
+      subject_user_id: ids.carol,
+      details: { old_role: "member", new_role: "admin" },
+    },
+  ]);
+
+  // Active admin (not owner) cannot change roles.
+  await assert.rejects(
+    asUser(app, ids.carol, (c) =>
+      c.query("SELECT change_membership_role($1, $2, 'admin')", [orgId, ids.dave]),
+    ),
+    expectErrorCode("42501"),
+  );
+  // Cannot grant owner, touch an owner membership, or no-op a role.
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT change_membership_role($1, $2, 'owner')", [orgId, ids.dave]),
+    ),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT change_membership_role($1, $2, 'member')", [orgId, ids.alice]),
+    ),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT change_membership_role($1, $2, 'admin')", [orgId, ids.carol]),
+    ),
+    expectErrorCode("22023"),
+  );
+  // Invited memberships cannot have roles changed.
+  await inviteAs(ids.alice, orgId, "bob@example.com", "member");
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT change_membership_role($1, $2, 'admin')", [orgId, ids.bob]),
+    ),
+    expectErrorCode("22023"),
+  );
+  // Missing identity and nonexistent membership are rejected.
+  await assert.rejects(
+    asUser(app, null, (c) =>
+      c.query("SELECT change_membership_role($1, $2, 'admin')", [orgId, ids.dave]),
+    ),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT change_membership_role($1, $2, 'admin')", [orgId, "99999999-9999-9999-9999-999999999999"]),
+    ),
+    expectErrorCode("22023"),
+  );
+
+  const changes = await asUser(app, ids.alice, (c) =>
+    c.query(
+      "SELECT count(*)::int AS n FROM organization_audit_log WHERE organization_id = $1 AND action = 'member_role_changed'",
+      [orgId],
+    ),
+  );
+  assert.equal(changes.rows[0].n, 1, "failed role changes must not write audit rows");
+});
+
+test("revoke_membership revokes active access immediately, audits it, and blocks re-acceptance", async () => {
+  const orgId = await createOrgAs(ids.alice, "Revocation Org");
+  await inviteAs(ids.alice, orgId, "dave@example.com", "admin");
+  const daveInvite = (await admin.query("SELECT id FROM memberships WHERE organization_id = $1 AND user_id = $2", [orgId, ids.dave])).rows[0].id;
+  await asUser(app, ids.dave, (c) => c.query("SELECT accept_invitation($1)", [daveInvite]));
+
+  // Active admin has organization access before revocation.
+  const orgBefore = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [orgId]),
+  );
+  assert.equal(orgBefore.rowCount, 1);
+
+  // Admin (non-owner) cannot revoke, even themselves.
+  await assert.rejects(
+    asUser(app, ids.dave, (c) => c.query("SELECT revoke_membership($1, $2)", [orgId, ids.dave])),
+    expectErrorCode("42501"),
+  );
+
+  await asUser(app, ids.alice, (c) =>
+    c.query("SELECT revoke_membership($1, $2)", [orgId, ids.dave]),
+  );
+
+  // Access disappears immediately (RLS active-status check).
+  const orgAfter = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [orgId]),
+  );
+  assert.equal(orgAfter.rowCount, 0);
+  assert.deepEqual(await auditActions(ids.dave, orgId), []);
+
+  const row = await admin.query(
+    "SELECT status, accepted_at IS NOT NULL AS was_accepted, revoked_at IS NOT NULL AS revoked FROM memberships WHERE organization_id = $1 AND user_id = $2",
+    [orgId, ids.dave],
+  );
+  assert.deepEqual(row.rows, [{ status: "revoked", was_accepted: true, revoked: true }]);
+
+  const audit = await asUser(app, ids.alice, (c) =>
+    c.query(
+      "SELECT actor_user_id, subject_user_id, details FROM organization_audit_log WHERE organization_id = $1 AND action = 'member_revoked'",
+      [orgId],
+    ),
+  );
+  assert.deepEqual(audit.rows, [
+    {
+      actor_user_id: ids.alice,
+      subject_user_id: ids.dave,
+      details: { previous_status: "active", role: "admin" },
+    },
+  ]);
+
+  // Revoked user can be re-invited cleanly and only regains access after accepting again.
+  const reinviteId = await inviteAs(ids.alice, orgId, "dave@example.com", "member");
+  const orgDuringReinvite = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [orgId]),
+  );
+  assert.equal(orgDuringReinvite.rowCount, 0);
+  await asUser(app, ids.dave, (c) => c.query("SELECT accept_invitation($1)", [reinviteId]));
+  const orgAfterRejoin = await asUser(app, ids.dave, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [orgId]),
+  );
+  assert.equal(orgAfterRejoin.rowCount, 1);
+});
+
+test("revoke_membership handles invitations and rejects owner/replay/invalid targets", async () => {
+  const orgId = await createOrgAs(ids.alice, "Invitation Revoke Org");
+  const bobInvite = await inviteAs(ids.alice, orgId, "bob@example.com", "member");
+
+  // Revoking an invited membership records invitation_revoked.
+  await asUser(app, ids.alice, (c) =>
+    c.query("SELECT revoke_membership($1, $2)", [orgId, ids.bob]),
+  );
+  const row = await admin.query(
+    "SELECT status, accepted_at, revoked_at FROM memberships WHERE organization_id = $1 AND user_id = $2",
+    [orgId, ids.bob],
+  );
+  assert.equal(row.rows[0].status, "revoked");
+  assert.equal(row.rows[0].accepted_at, null);
+  assert.ok(row.rows[0].revoked_at);
+
+  assert.deepEqual(await auditActions(ids.alice, orgId), [
+    "organization_created",
+    "member_invited",
+    "invitation_revoked",
+  ]);
+
+  // Revoked invitation cannot be accepted, and replayed revocation fails.
+  await assert.rejects(
+    asUser(app, ids.bob, (c) => c.query("SELECT accept_invitation($1)", [bobInvite])),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) => c.query("SELECT revoke_membership($1, $2)", [orgId, ids.bob])),
+    expectErrorCode("22023"),
+  );
+
+  // Owners cannot be revoked (including self-revocation / last-owner lockout).
+  await assert.rejects(
+    asUser(app, ids.alice, (c) => c.query("SELECT revoke_membership($1, $2)", [orgId, ids.alice])),
+    expectErrorCode("22023"),
+  );
+  // Nonexistent membership and missing identity are rejected.
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT revoke_membership($1, $2)", [orgId, "99999999-9999-9999-9999-999999999999"]),
+    ),
+    expectErrorCode("22023"),
+  );
+  await assert.rejects(
+    asUser(app, null, (c) => c.query("SELECT revoke_membership($1, $2)", [orgId, ids.bob])),
+    expectErrorCode("42501"),
+  );
+
+  const revokes = await asUser(app, ids.alice, (c) =>
+    c.query(
+      "SELECT count(*)::int AS n FROM organization_audit_log WHERE organization_id = $1 AND action IN ('invitation_revoked', 'member_revoked')",
+      [orgId],
+    ),
+  );
+  assert.equal(revokes.rows[0].n, 1, "failed revocations must not write audit rows");
 });

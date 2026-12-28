@@ -5,7 +5,7 @@
 -- and the application role has SELECT only: no direct writes yet.
 --
 -- This slice proves fail-closed reads and constraints. See
--- 002_membership_write_rpcs.sql for the narrow write RPCs.
+-- 002_membership_write_rpcs.sql and 003_role_boundaries_audit.sql for writes.
 
 DO $$
 BEGIN
