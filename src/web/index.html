@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Relaydesk Workspace</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/styles.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>Relaydesk</h1>
+        <p class="subtitle">Tenant-scoped workspace &mdash; PostgreSQL RLS is the boundary</p>
+      </div>
+      <div class="topbar-actions">
+        <span id="whoami-chip" class="chip" hidden></span>
+        <button id="sign-out-btn" type="button" class="secondary" hidden>Sign out</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
+
+      <section id="auth-section" class="card auth-card" aria-labelledby="auth-heading">
+        <h2 id="auth-heading">Sign in</h2>
+        <p class="muted">
+          Authenticate with a bearer token. Tokens are stored only in this tab's
+          <code>sessionStorage</code> &mdash; never in cookies or URLs &mdash; so you can open two
+          tabs as different users to verify tenant isolation.
+        </p>
+
+        <form id="token-form" class="stack">
+          <label for="token-input">Bearer token (from your identity provider or dev token endpoint)</label>
+          <textarea id="token-input" rows="3" autocomplete="off" spellcheck="false"
+            placeholder="eyJhbGciOiJIUzI1NiIs..."></textarea>
+          <div class="row">
+            <button type="submit">Use token</button>
+          </div>
+        </form>
+
+        <div id="dev-auth-panel" class="dev-panel" hidden>
+          <h3>Local development sign-in</h3>
+          <p class="muted">
+            Development token minting is enabled (<code>RELAYDESK_DEV_AUTH=true</code>).
+            Enter a provisioned user UUID to get a short-lived local token.
+          </p>
+          <form id="dev-token-form" class="stack">
+            <label for="dev-user-input">Provisioned user UUID</label>
+            <input id="dev-user-input" type="text" autocomplete="off" spellcheck="false"
+              placeholder="11111111-1111-1111-1111-111111111111" required>
+            <div class="row">
+              <button type="submit">Get dev token &amp; sign in</button>
+            </div>
+          </form>
+          <details class="hint">
+            <summary>How do I find local user UUIDs?</summary>
+            <p>Run this against local Postgres to list provisioned users (or insert new ones):</p>
+            <pre>docker compose exec -T postgres psql -U postgres -d relaydesk -c "SELECT id, email, full_name FROM users ORDER BY email;"</pre>
+          </details>
+        </div>
+      </section>
+
+      <div id="workspace-section" hidden>
+        <section id="unprovisioned-card" class="card warning" hidden aria-live="polite">
+          <h2>Identity not provisioned</h2>
+          <p>
+            Your token is valid, but its subject (<code id="unprovisioned-sub"></code>) does not
+            match a row in <code>users</code>. RLS therefore returns no profile and writes fail closed.
+          </p>
+        </section>
+
+        <div id="provisioned-layout" class="layout">
+          <aside class="sidebar">
+            <section class="card" aria-labelledby="profile-heading">
+              <h2 id="profile-heading">You</h2>
+              <p id="profile-name" class="strong"></p>
+              <p id="profile-email" class="muted"></p>
+              <p class="uuid-line">User ID: <code id="profile-id"></code></p>
+            </section>
+
+            <section class="card" aria-labelledby="orgs-heading">
+              <div class="card-head">
+                <h2 id="orgs-heading">Organizations</h2>
+                <button id="refresh-me-btn" type="button" class="secondary small">Refresh</button>
+              </div>
+              <p class="muted small-text">Only organizations where you are an active member appear (RLS).</p>
+              <ul id="org-list" class="org-list"></ul>
+              <form id="create-org-form" class="stack compact-top">
+                <label for="org-name-input">New organization</label>
+                <input id="org-name-input" type="text" maxlength="200" placeholder="Acme Ops" required>
+                <button type="submit">Create organization</button>
+              </form>
+            </section>
+
+            <section id="invitations-card" class="card" aria-labelledby="invitations-heading" hidden>
+              <h2 id="invitations-heading">Pending invitations</h2>
+              <p class="muted small-text">
+                Organization names stay hidden by RLS until you accept an invitation.
+              </p>
+              <ul id="invitation-list" class="invitation-list"></ul>
+            </section>
+
+            <section id="revoked-card" class="card" aria-labelledby="revoked-heading" hidden>
+              <h2 id="revoked-heading">Revoked memberships</h2>
+              <ul id="revoked-list" class="muted-list small-text"></ul>
+            </section>
+          </aside>
+
+          <div class="content">
+            <section id="no-org-card" class="card muted" aria-live="polite">
+              Select an organization on the left, create one, or accept a pending invitation.
+            </section>
+
+            <div id="org-detail" hidden>
+              <section class="card" aria-labelledby="org-title">
+                <div class="card-head">
+                  <div>
+                    <h2 id="org-title"></h2>
+                    <p class="muted small-text">Your role: <span id="org-my-role" class="badge"></span></p>
+                  </div>
+                  <button id="refresh-org-btn" type="button" class="secondary small">Refresh</button>
+                </div>
+                <p class="muted small-text uuid-line">Organization ID: <code id="org-id-label"></code></p>
+
+                <form id="invite-form" class="invite-form" hidden>
+                  <h3>Invite member</h3>
+                  <p class="muted small-text">Owner only. The user must already exist in <code>users</code>.</p>
+                  <div class="inline-fields">
+                    <div>
+                      <label for="invite-email">Email</label>
+                      <input id="invite-email" type="email" maxlength="320" placeholder="teammate@example.com" required>
+                    </div>
+                    <div>
+                      <label for="invite-role">Role</label>
+                      <select id="invite-role">
+                        <option value="member">member</option>
+                        <option value="admin">admin</option>
+                      </select>
+                    </div>
+                    <div class="align-end">
+                      <button type="submit">Invite</button>
+                    </div>
+                  </div>
+                </form>
+              </section>
+
+              <section class="card" aria-labelledby="roster-heading">
+                <h2 id="roster-heading">Members</h2>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">Member</th>
+                        <th scope="col">Role</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="roster-body"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="card" aria-labelledby="audit-heading">
+                <div class="card-head">
+                  <h2 id="audit-heading">Audit log</h2>
+                  <span class="muted small-text">Append-only &middot; active members only &middot; first 200 events</span>
+                </div>
+                <ol id="audit-list" class="audit-list"></ol>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

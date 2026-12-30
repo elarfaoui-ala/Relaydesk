@@ -3,8 +3,9 @@
 Relaydesk is a multi-tenant operations and workflow system.
 
 The repository builds the system outward from the trust boundary: PostgreSQL
-row-level security first, then narrow write RPCs and audit history, then an HTTP
-API that maps verified token identity onto that boundary.
+row-level security first, then narrow write RPCs and audit history, an HTTP API
+that maps verified token identity onto that boundary, and a thin same-origin
+web UI that never becomes an authorization boundary of its own.
 
 ## First slice: RLS read boundary (`sql/001_init.sql`)
 
@@ -20,8 +21,8 @@ API that maps verified token identity onto that boundary.
 - `create_organization(name)`: creator becomes an active `owner`
 - `invite_member(organization_id, email, role)`: active `owner` only, `admin` or
   `member` role, creates an `invited` membership
-- `accept_invitation(membership_id)`: invited user only, exact `invited` →
-  `active` transition; organization access begins on acceptance
+- `accept_invitation(membership_id)`: invited user only, exact `invited` -> `active`
+  transition; organization access begins on acceptance
 - `relaydesk_app` keeps `SELECT`-only table access; writes go through
   `SECURITY DEFINER` functions owned by `relaydesk_rpc` with pinned `search_path`
 
@@ -33,7 +34,7 @@ API that maps verified token identity onto that boundary.
 - Existing membership RPCs emit audit rows in the same transaction
 - `change_membership_role` and `revoke_membership`: owner-only, never assign or
   revoke `owner`, immediate loss of org and audit access on revocation
-- Revoked users can be re-invited (`revoked` → `invited`) and must accept again
+- Revoked users can be re-invited (`revoked` -> `invited`) and must accept again
 
 ## Fourth slice: HTTP identity boundary (`src/`)
 
@@ -49,27 +50,46 @@ API that maps verified token identity onto that boundary.
   statuses (`400`/`401`/`403`/`404`/`409`/`413`/`422`/`500`) without SQL leakage
 - `GET /api/dev/token` is disabled unless `RELAYDESK_DEV_AUTH=true`
 
-### Endpoints
+## Fifth slice: thin web UI and roster read (`src/web/`, `sql/004_roster_read_rpc.sql`)
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/healthz` | Public liveness check |
-| `GET` | `/api/me` | Caller's profile (RLS) and memberships (RLS) |
-| `POST` | `/api/organizations` | Create organization `{ name }` (creator becomes owner) |
-| `POST` | `/api/organizations/:orgId/invitations` | Owner invites `{ email, role }` (`admin`/`member`) |
-| `POST` | `/api/invitations/:membershipId/accept` | Invited user accepts their own invitation |
-| `PATCH` | `/api/organizations/:orgId/members/:userId` | Owner changes role `{ role }` (`admin`/`member`) |
-| `DELETE` | `/api/organizations/:orgId/members/:userId` | Owner revokes member or pending invitation |
-| `GET` | `/api/organizations/:orgId/audit` | Organization audit events (active members only) |
-| `GET` | `/api/dev/token?sub=<uuid>` | Dev-only token minting (`RELAYDESK_DEV_AUTH=true`) |
+- Zero-build vanilla ES-module UI served from the same origin as the API on an
+  exact file allowlist (`/`, `/app.js`, `/view-model.js`, `/styles.css`, etc.),
+  with strict CSP (`default-src 'none'`, no `'unsafe-inline'` or `'unsafe-eval'`)
+- Tokens are kept in per-tab `sessionStorage` and sent as `Authorization: Bearer`
+  headers — never cookies, never URLs — so two tabs can be different users
+- UI renders with `textContent` (no `innerHTML` data injection) and re-reads
+  server state after every mutation so revocation/role changes show immediately
+- `list_organization_members(org_id)` (`SECURITY DEFINER`, active members only)
+  returns an empty set for non-active callers without widening `memberships`
+  table RLS or leaking organization existence
+- Dev-token sign-in form appears only when `/api/public-config` reports
+  `devAuthEnabled: true` (`RELAYDESK_DEV_AUTH=true`)
 
-36 automated tests in `tests/`:
-- 19 PostgreSQL RLS/RPC tests (`tests/rls.test.mjs`)
-- 10 HTTP + PostgreSQL integration tests (`tests/api.test.mjs`)
+### Endpoints and static routes
+
+| Method | Path | Purpose | Auth |
+| --- | --- | --- | --- |
+| `GET`/`HEAD` | `/`, `/index.html`, `/app.js`, `/view-model.js`, `/styles.css`, `/favicon.svg` | Allowlisted static web shell (strict CSP) | Public |
+| `GET` | `/healthz` | Liveness check | Public |
+| `GET` | `/api/public-config` | `{ devAuthEnabled }` feature flag for the UI | Public |
+| `GET` | `/api/me` | Caller's profile, own memberships (`id`, `organization_id`, `role`, `status`, timestamps), and RLS-visible `organizations` | Bearer |
+| `POST` | `/api/organizations` | Create organization `{ name }` (creator becomes owner) | Bearer |
+| `GET` | `/api/organizations/:orgId/members` | Roster via `list_organization_members` (active members only; `200 { members: [] }` otherwise) | Bearer |
+| `POST` | `/api/organizations/:orgId/invitations` | Owner invites `{ email, role }` (`admin`/`member`) | Bearer |
+| `POST` | `/api/invitations/:membershipId/accept` | Invited user accepts their own invitation | Bearer |
+| `PATCH` | `/api/organizations/:orgId/members/:userId` | Owner changes role `{ role }` (`admin`/`member`) | Bearer |
+| `DELETE` | `/api/organizations/:orgId/members/:userId` | Owner revokes member or pending invitation | Bearer |
+| `GET` | `/api/organizations/:orgId/audit` | Organization audit events (active members only) | Bearer |
+| `GET` | `/api/dev/token?sub=<uuid>` | Dev-only token minting (`RELAYDESK_DEV_AUTH=true`) | Dev mode only |
+
+45 automated tests in `tests/`:
+- 20 PostgreSQL RLS/RPC tests (`tests/rls.test.mjs`)
+- 12 HTTP + PostgreSQL integration tests (`tests/api.test.mjs`)
 - 7 JWT/bearer unit tests (`tests/auth.test.mjs`)
+- 6 pure UI view-model unit tests (`tests/view-model.test.mjs`)
 
-Next slice: user provisioning and external identity verification (or a thin UI
-on top of the HTTP API), plus owner transfer rules.
+Next slices: user provisioning and external identity verification (JWKS/IdP),
+plus owner transfer rules.
 
 ## Local verification
 
@@ -79,29 +99,40 @@ Start PostgreSQL on port `5433`:
 docker compose up -d
 ```
 
-Apply the schema and run the tests:
+Apply all migrations in order:
 
 ```bash
-docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f /dev/stdin < sql/001_init.sql
-docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f /dev/stdin < sql/002_membership_write_rpcs.sql
-docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f /dev/stdin < sql/003_role_boundaries_audit.sql
-npm ci
-npm test
+for f in sql/001_init.sql sql/002_membership_write_rpcs.sql sql/003_role_boundaries_audit.sql sql/004_roster_read_rpc.sql; do
+  docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f /dev/stdin < "$f"
+done
 ```
 
-On PowerShell, pipe the schema instead of using `<`:
+On PowerShell, pipe each file instead of using `<`:
 
 ```powershell
-Get-Content sql\001_init.sql -Raw | docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1
-Get-Content sql\002_membership_write_rpcs.sql -Raw | docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1
-Get-Content sql\003_role_boundaries_audit.sql -Raw | docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1
+$files = @(
+  "sql/001_init.sql",
+  "sql/002_membership_write_rpcs.sql",
+  "sql/003_role_boundaries_audit.sql",
+  "sql/004_roster_read_rpc.sql"
+)
+foreach ($f in $files) {
+  Get-Content $f -Raw | docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1
+}
+```
+
+Install dependencies and run the tests:
+
+```bash
+npm ci
+npm test
 ```
 
 `npm test` runs test files sequentially (`--test-concurrency=1`) because they
 share one local PostgreSQL. Connection strings can be overridden with
 `ADMIN_DATABASE_URL` (test setup only) and `APP_DATABASE_URL` (`relaydesk_app`).
 
-## Running the API locally
+## Running the API and web UI locally
 
 API configuration (environment variables):
 
@@ -109,44 +140,77 @@ API configuration (environment variables):
 - `APP_DATABASE_URL` (defaults to local `relaydesk_app` on port `5433`)
 - `RELAYDESK_TOKEN_AUDIENCE` (default `relaydesk-api`)
 - `RELAYDESK_TOKEN_ISSUER` (optional; enforced when set)
-- `RELAYDESK_DEV_AUTH` (`true` enables `/api/dev/token`; default off)
-- `HOST` (default `127.0.0.1`) and `PORT` (default `8090`, avoiding Fieldproof's `8080`)
+- `RELAYDESK_DEV_AUTH` (`true` enables `/api/dev/token` and the UI's dev sign-in
+  form; default off)
+- `HOST` (default `127.0.0.1`) and `PORT` (default `8090`, avoiding Fieldproof's
+  `8080`)
 
-Example local session (PowerShell):
+### Web UI walkthrough (PowerShell 5.1/7 compatible)
 
 ```powershell
-# 1. Generate an ephemeral local-only secret and start the API with dev tokens on.
-$env:RELAYDESK_JWT_SECRET = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+# 1. Generate an ephemeral local-only secret and start API + UI with dev tokens on.
+$env:RELAYDESK_JWT_SECRET = node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64'))"
 $env:RELAYDESK_DEV_AUTH = "true"
 npm run start:api
 ```
 
-In a second PowerShell terminal:
+In a second PowerShell terminal, provision two local users (user provisioning
+itself is not an API yet):
 
 ```powershell
-# 2. Provision a local user (user provisioning itself is not an API yet).
-$sql = "INSERT INTO users (email, full_name) VALUES ('dev@example.com', 'Dev User') ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name RETURNING id"
-$userId = ($sql | docker compose exec -T postgres psql -U postgres -d relaydesk -At -f /dev/stdin).Trim()
+$sql = @"
+INSERT INTO users (email, full_name) VALUES
+  ('alice@example.com', 'Alice Owner'),
+  ('bob@example.com', 'Bob Member')
+ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name
+RETURNING id, email;
+"@
+$sql | docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1
+```
 
-# 3. Mint a dev token and call the API.
+Then open **http://127.0.0.1:8090/**:
+
+1. In Tab 1, paste Alice's `id` into **Local development sign-in** and click
+   **Get dev token & sign in**. Create an organization (you become `owner`) and
+   invite `bob@example.com` as `member` (or `admin`).
+2. Open a second browser tab on the same URL and sign in as Bob (using his UUID).
+   Because tokens live in per-tab `sessionStorage`, Tab 1 stays signed in as
+   Alice. Bob sees the pending invitation with only the organization UUID (RLS
+   hides the org name until acceptance). Click **Accept invitation**.
+3. In Tab 1, click **Refresh** (or the organization name): Bob now appears as an
+   active member. Promote him, change roles, or revoke access. Every action adds
+   an entry to the append-only audit log.
+4. Click **Refresh** in Tab 2 after a revocation: the organization immediately
+   disappears from Bob's active list and roster/audit access returns empty sets.
+
+On bash, use `openssl rand -base64 32` for the secret.
+
+### Calling the API directly
+
+```powershell
+# Uses the running API from above.
+$userId = "11111111-1111-1111-1111-111111111111" # or any provisioned user UUID
+"INSERT INTO users (id, email, full_name) VALUES ('$userId', 'dev@example.com', 'Dev User') ON CONFLICT (id) DO NOTHING" |
+  docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1
+
 $token = (Invoke-RestMethod "http://127.0.0.1:8090/api/dev/token?sub=$userId").token
 $headers = @{ Authorization = "Bearer $token" }
 Invoke-RestMethod -Headers $headers -Method Post -Uri "http://127.0.0.1:8090/api/organizations" -ContentType "application/json" -Body '{"name":"Acme Ops"}'
 Invoke-RestMethod -Headers $headers -Uri "http://127.0.0.1:8090/api/me"
 ```
 
-On bash, use `openssl rand -base64 32` for the secret and standard `curl` calls.
-
 ## Repository layout
 
 ```text
-sql/      schema, RLS policies, and write RPCs
-src/      HTTP API (auth, per-request transaction helper, server, CLI entry)
-tests/    JWT unit tests and PostgreSQL-backed RLS, RPC, and HTTP tests
-docs/adr/ architecture decisions
+sql/         schema, RLS policies, write RPCs, and roster read RPC
+src/         HTTP API (auth, per-request transaction helper, server, CLI entry)
+src/web/     zero-build static web UI (HTML, CSS, DOM app, pure view-model)
+tests/       JWT unit tests, PostgreSQL RLS/RPC and HTTP tests, view-model tests
+docs/adr/    architecture decision records
 ```
 
-- [ADR 0001](docs/adr/0001-rls-trust-boundary.md) — RLS isolation model
-- [ADR 0002](docs/adr/0002-membership-write-rpcs.md) — write-authorization boundary
-- [ADR 0003](docs/adr/0003-role-boundaries-audit-log.md) — audit log and role boundaries
-- [ADR 0004](docs/adr/0004-http-identity-boundary.md) — HTTP identity and transaction-local RLS context
+- [ADR 0001](docs/adr/0001-rls-trust-boundary.md) -> RLS isolation model
+- [ADR 0002](docs/adr/0002-membership-write-rpcs.md) -> write-authorization boundary
+- [ADR 0003](docs/adr/0003-role-boundaries-audit-log.md) -> audit log and role boundaries
+- [ADR 0004](docs/adr/0004-http-identity-boundary.md) -> HTTP identity and transaction-local RLS context
+- [ADR 0005](docs/adr/0005-web-ui-and-roster-boundary.md) -> same-origin web UI and roster read boundary

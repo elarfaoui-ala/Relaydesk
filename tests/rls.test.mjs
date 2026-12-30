@@ -651,3 +651,62 @@ test("revoke_membership handles invitations and rejects owner/replay/invalid tar
   );
   assert.equal(revokes.rows[0].n, 1, "failed revocations must not write audit rows");
 });
+
+test("list_organization_members enforces active membership without widening memberships RLS", async () => {
+  const orgId = await createOrgAs(ids.alice, "Roster RLS Org");
+  await inviteAs(ids.alice, orgId, "bob@example.com", "member");
+  await admin.query(
+    `INSERT INTO memberships (organization_id, user_id, role, status, accepted_at)
+     VALUES ($1, $2, 'admin', 'active', now())`,
+    [orgId, ids.carol],
+  );
+
+  // Active admin Carol sees the full roster ordered by owner, then others.
+  const carolRoster = await asUser(app, ids.carol, (c) =>
+    c.query("SELECT user_id, email, role, status FROM list_organization_members($1)", [orgId]),
+  );
+  assert.equal(carolRoster.rowCount, 3);
+  assert.equal(carolRoster.rows[0].user_id, ids.alice);
+  assert.equal(carolRoster.rows[0].role, "owner");
+  assert.ok(carolRoster.rows.every((r) => typeof r.email === "string" && r.email.includes("@")));
+
+  // Roster RPC does not widen table SELECT: Carol's direct membership query still sees only herself.
+  const directRows = await asUser(app, ids.carol, (c) =>
+    c.query("SELECT user_id FROM memberships WHERE organization_id = $1", [orgId]),
+  );
+  assert.deepEqual(directRows.rows, [{ user_id: ids.carol }]);
+
+  // Invited Bob and outsider Dave get zero rows (no org existence leak).
+  for (const nonActive of [ids.bob, ids.dave]) {
+    const res = await asUser(app, nonActive, (c) =>
+      c.query("SELECT * FROM list_organization_members($1)", [orgId]),
+    );
+    assert.equal(res.rowCount, 0);
+  }
+
+  // Unknown organization returns an empty set too.
+  const unknown = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT * FROM list_organization_members($1)", [
+      "99999999-9999-9999-9999-999999999999",
+    ]),
+  );
+  assert.equal(unknown.rowCount, 0);
+
+  // Revocation removes roster visibility immediately for Carol, not for Alice.
+  await asUser(app, ids.alice, (c) => c.query("SELECT revoke_membership($1, $2)", [orgId, ids.carol]));
+  const carolAfter = await asUser(app, ids.carol, (c) =>
+    c.query("SELECT * FROM list_organization_members($1)", [orgId]),
+  );
+  assert.equal(carolAfter.rowCount, 0);
+
+  const aliceSeesRevoked = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT status FROM list_organization_members($1) WHERE user_id = $2", [orgId, ids.carol]),
+  );
+  assert.deepEqual(aliceSeesRevoked.rows, [{ status: "revoked" }]);
+
+  // Missing transaction identity fails closed with 42501.
+  await assert.rejects(
+    asUser(app, null, (c) => c.query("SELECT * FROM list_organization_members($1)", [orgId])),
+    expectErrorCode("42501"),
+  );
+});

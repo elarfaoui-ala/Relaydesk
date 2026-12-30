@@ -8,6 +8,7 @@ import {
   verifyHs256Token,
 } from "./auth.js";
 import { withUserTransaction } from "./db.js";
+import { isStaticRoute, serveStatic } from "./web-static.js";
 
 const MAX_BODY_BYTES = 16 * 1024;
 const AUDIT_PAGE_LIMIT = 200;
@@ -117,12 +118,20 @@ export function createApiServer({
 
     if (req.method === "GET" && pathname === "/api/me") {
       const result = await run(async (c) => {
-        // RLS restricts both queries to the transaction-local caller.
+        // RLS restricts every query to the transaction-local caller.
         const users = await c.query("SELECT id, email, full_name FROM users");
         const memberships = await c.query(
-          "SELECT organization_id, role, status, accepted_at, revoked_at FROM memberships ORDER BY created_at, id",
+          "SELECT id, organization_id, role, status, accepted_at, revoked_at FROM memberships ORDER BY created_at, id",
         );
-        return { user: users.rows[0] ?? null, memberships: memberships.rows };
+        // RLS returns only organizations where the caller is an active member.
+        const organizations = await c.query(
+          "SELECT id, name FROM organizations ORDER BY name",
+        );
+        return {
+          user: users.rows[0] ?? null,
+          memberships: memberships.rows,
+          organizations: organizations.rows,
+        };
       });
       sendJson(res, 200, result);
       return true;
@@ -158,6 +167,16 @@ export function createApiServer({
         ]),
       );
       sendJson(res, 201, { membership_id: invited.rows[0].id });
+      return true;
+    }
+
+    if ((match = /^\/api\/organizations\/([^/]+)\/members$/.exec(pathname)) && req.method === "GET") {
+      const orgId = requireUuidParam(match[1]);
+      // SECURITY DEFINER RPC returns an empty set for non-active callers.
+      const members = await run((c) =>
+        c.query("SELECT * FROM list_organization_members($1)", [orgId]),
+      );
+      sendJson(res, 200, { members: members.rows });
       return true;
     }
 
@@ -217,8 +236,18 @@ export function createApiServer({
       const url = new URL(req.url ?? "/", "http://localhost");
       const pathname = url.pathname;
 
+      if (isStaticRoute(req.method, pathname)) {
+        await serveStatic(req, res, pathname);
+        return;
+      }
+
       if (req.method === "GET" && pathname === "/healthz") {
         sendJson(res, 200, { status: "ok" });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/public-config") {
+        sendJson(res, 200, { devAuthEnabled: devAuth === true });
         return;
       }
 

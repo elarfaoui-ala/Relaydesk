@@ -29,7 +29,7 @@ const port = Number.parseInt(process.env.PORT ?? "8090", 10);
 const host = process.env.HOST ?? "127.0.0.1";
 
 server.listen(port, host, () => {
-  console.log(`Relaydesk API listening on http://${host}:${port}`);
+  console.log(`Relaydesk API and web UI listening on http://${host}:${port}`);
   if (process.env.RELAYDESK_DEV_AUTH === "true") {
     console.log("Development token endpoint enabled (GET /api/dev/token?sub=<uuid>)");
   }

@@ -175,7 +175,7 @@ test("unprovisioned token subject sees empty RLS results and cannot create an or
 
   const me = await api("/api/me", { token });
   assert.equal(me.status, 200);
-  assert.deepEqual(me.body, { user: null, memberships: [] });
+  assert.deepEqual(me.body, { user: null, memberships: [], organizations: [] });
 
   const create = await api("/api/organizations", { token, method: "POST", body: { name: "Ghost Org" } });
   assert.equal(create.status, 422);
@@ -499,4 +499,154 @@ test("development token endpoint is disabled by default and works only when expl
 
   const badSub = await api("/api/dev/token?sub=not-a-uuid", { base: devBaseUrl });
   assert.equal(badSub.status, 400);
+});
+
+test("web shell is public, CSP-hardened, and restricted to an exact file allowlist", async () => {
+  const home = await api("/");
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get("content-type") ?? "", /^text\/html/);
+  const csp = home.headers.get("content-security-policy") ?? "";
+  for (const directive of [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+  ]) {
+    assert.ok(csp.includes(directive), `CSP missing ${directive}: ${csp}`);
+  }
+  assert.ok(!csp.includes("unsafe-inline"), "CSP must not allow inline scripts/styles");
+  assert.ok(!csp.includes("unsafe-eval"), "CSP must not allow eval");
+  assert.equal(home.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(home.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(home.headers.get("cache-control"), "no-store");
+
+  assert.ok(home.text.includes('<script type="module" src="/app.js"></script>'));
+  assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/.test(home.text), "no inline script blocks allowed");
+  assert.ok(!home.text.includes("style="), "no inline style attributes allowed");
+  assert.ok(!/\son[a-z]+=/.test(home.text), "no inline event handler attributes allowed");
+
+  const assets = [
+    ["/index.html", /^text\/html/],
+    ["/app.js", /^text\/javascript/],
+    ["/view-model.js", /^text\/javascript/],
+    ["/styles.css", /^text\/css/],
+    ["/favicon.svg", /^image\/svg\+xml/],
+  ];
+  for (const [path, typeRe] of assets) {
+    const res = await api(path);
+    assert.equal(res.status, 200, `${path}: ${res.status}`);
+    assert.match(res.headers.get("content-type") ?? "", typeRe);
+    assert.ok(res.headers.get("content-security-policy")?.includes("default-src 'none'"));
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  }
+
+  const head = await fetch(`${baseUrl}/`, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+
+  // Non-allowlisted files and traversal attempts are never read from disk.
+  for (const path of [
+    "/package.json",
+    "/src/server.js",
+    "/sql/001_init.sql",
+    "/..%2f..%2fpackage.json",
+    "/%2e%2e/%2e%2e/package.json",
+    "/favicon.ico",
+  ]) {
+    const res = await api(path, { token: tokenFor(people.anna.id) });
+    assert.equal(res.status, 404, `${path} must not be served: got ${res.status}`);
+  }
+
+  const postToStatic = await api("/", { method: "POST", body: {} });
+  assert.equal(postToStatic.status, 401, "non-GET static requests hit the auth gate");
+
+  const cfgOff = await api("/api/public-config");
+  assert.equal(cfgOff.status, 200);
+  assert.deepEqual(cfgOff.body, { devAuthEnabled: false });
+  const cfgOn = await api("/api/public-config", { base: devBaseUrl });
+  assert.equal(cfgOn.status, 200);
+  assert.deepEqual(cfgOn.body, { devAuthEnabled: true });
+});
+
+test("/api/me organizations and roster endpoint expose only active-member visibility", async () => {
+  const orgId = await createOrgAs(people.anna.id, "Roster Boundary Org");
+
+  const annaMe = await api("/api/me", { token: tokenFor(people.anna.id) });
+  assert.ok(annaMe.body.organizations.some((o) => o.id === orgId && o.name === "Roster Boundary Org"));
+
+  const benInvite = await inviteAs(people.anna.id, orgId, people.ben.email, "member");
+  const membershipId = benInvite.body.membership_id;
+
+  // Invited (not yet active) Ben sees his own membership with its id, not the org or roster.
+  const benInvitedMe = await api("/api/me", { token: tokenFor(people.ben.id) });
+  assert.ok(benInvitedMe.body.organizations.every((o) => o.id !== orgId));
+  const benInv = benInvitedMe.body.memberships.find((m) => m.organization_id === orgId);
+  assert.equal(benInv.id, membershipId);
+  assert.equal(benInv.status, "invited");
+
+  const benInvitedRoster = await api(`/api/organizations/${orgId}/members`, {
+    token: tokenFor(people.ben.id),
+  });
+  assert.equal(benInvitedRoster.status, 200);
+  assert.deepEqual(benInvitedRoster.body, { members: [] });
+
+  // Outsider also gets an empty roster and no org visibility (no existence leak).
+  const caraRoster = await api(`/api/organizations/${orgId}/members`, {
+    token: tokenFor(people.cara.id),
+  });
+  assert.deepEqual(caraRoster.body, { members: [] });
+  const caraMe = await api("/api/me", { token: tokenFor(people.cara.id) });
+  assert.ok(caraMe.body.organizations.every((o) => o.id !== orgId));
+
+  // After acceptance, Ben sees the organization and full roster (including invited rows).
+  await inviteAs(people.anna.id, orgId, people.cara.email, "admin");
+  assert.equal((await acceptAs(people.ben.id, membershipId)).status, 200);
+
+  const benActiveMe = await api("/api/me", { token: tokenFor(people.ben.id) });
+  assert.ok(benActiveMe.body.organizations.some((o) => o.id === orgId));
+
+  const benRoster = await api(`/api/organizations/${orgId}/members`, {
+    token: tokenFor(people.ben.id),
+  });
+  assert.equal(benRoster.status, 200);
+  assert.equal(benRoster.body.members.length, 3);
+  const rolesByEmail = Object.fromEntries(
+    benRoster.body.members.map((m) => [m.email, [m.role, m.status]]),
+  );
+  assert.deepEqual(rolesByEmail[people.anna.email], ["owner", "active"]);
+  assert.deepEqual(rolesByEmail[people.ben.email], ["member", "active"]);
+  assert.deepEqual(rolesByEmail[people.cara.email], ["admin", "invited"]);
+
+  // Revocation cuts roster and org visibility immediately, while owner still sees revoked row.
+  assert.equal(
+    (
+      await api(`/api/organizations/${orgId}/members/${people.ben.id}`, {
+        token: tokenFor(people.anna.id),
+        method: "DELETE",
+      })
+    ).status,
+    200,
+  );
+
+  const benRevokedRoster = await api(`/api/organizations/${orgId}/members`, {
+    token: tokenFor(people.ben.id),
+  });
+  assert.deepEqual(benRevokedRoster.body, { members: [] });
+  const benRevokedMe = await api("/api/me", { token: tokenFor(people.ben.id) });
+  assert.ok(benRevokedMe.body.organizations.every((o) => o.id !== orgId));
+
+  const annaRoster = await api(`/api/organizations/${orgId}/members`, {
+    token: tokenFor(people.anna.id),
+  });
+  const benInAnnaRoster = annaRoster.body.members.find((m) => m.email === people.ben.email);
+  assert.equal(benInAnnaRoster.status, "revoked");
+
+  assert.equal(
+    (await api("/api/organizations/not-a-uuid/members", { token: tokenFor(people.anna.id) })).status,
+    400,
+  );
+  assert.equal((await api(`/api/organizations/${orgId}/members`)).status, 401);
 });
