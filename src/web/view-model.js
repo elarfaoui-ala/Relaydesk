@@ -71,6 +71,7 @@ export function memberRowView(member, myRole) {
     nextRoles,
     canChangeRole: nextRoles.length > 0,
     canRevoke: isOwnerActor && !isOwnerTarget && !isRevoked,
+    canTransferOwnership: isOwnerActor && isActive && !isOwnerTarget,
     revokeLabel: member.status === "invited" ? "Cancel invite" : "Revoke access",
   };
 }
@@ -111,6 +112,9 @@ export function auditEventView(event, members = []) {
       break;
     case "member_revoked":
       summary = `${actor} revoked ${subject}'s access`;
+      break;
+    case "ownership_transferred":
+      summary = `${actor} transferred ownership to ${subject} (former owner is now admin)`;
       break;
     default:
       summary = `${actor} performed ${event.action} on ${subject}`;

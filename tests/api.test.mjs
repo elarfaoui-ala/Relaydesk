@@ -650,3 +650,117 @@ test("/api/me organizations and roster endpoint expose only active-member visibi
   );
   assert.equal((await api(`/api/organizations/${orgId}/members`)).status, 401);
 });
+
+test("ownership transfer over HTTP switches owner powers atomically and enforces target rules", async () => {
+  const orgId = await createOrgAs(people.anna.id, "HTTP Ownership Transfer Org");
+  const benInvite = await inviteAs(people.anna.id, orgId, people.ben.email, "member");
+  await acceptAs(people.ben.id, benInvite.body.membership_id);
+  await inviteAs(people.anna.id, orgId, people.cara.email, "admin"); // Cara stays invited
+
+  const url = (org, target) =>
+    `/api/organizations/${org}/members/${target}/transfer-ownership`;
+
+  assert.equal(
+    (await api(url(orgId, people.ben.id), { method: "POST" })).status,
+    401,
+  );
+  assert.equal(
+    (
+      await api(url(orgId, people.anna.id), {
+        token: tokenFor(people.ben.id),
+        method: "POST",
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await api(url("bad-org", people.ben.id), {
+        token: tokenFor(people.anna.id),
+        method: "POST",
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await api(url(orgId, "bad-user"), {
+        token: tokenFor(people.anna.id),
+        method: "POST",
+      })
+    ).status,
+    400,
+  );
+
+  // Invited target, non-member target, and self-transfer are rejected and leave roles intact.
+  for (const target of [
+    people.cara.id,
+    "90909090-9090-9090-9090-909090909090",
+    people.anna.id,
+  ]) {
+    const res = await api(url(orgId, target), {
+      token: tokenFor(people.anna.id),
+      method: "POST",
+    });
+    assert.equal(res.status, 400, res.text);
+    assert.deepEqual(res.body, { error: "invalid_request" });
+  }
+
+  const ok = await api(url(orgId, people.ben.id), {
+    token: tokenFor(people.anna.id),
+    method: "POST",
+  });
+  assert.equal(ok.status, 200, ok.text);
+  assert.deepEqual(ok.body, {
+    organization_id: orgId,
+    previous_owner_user_id: people.anna.id,
+    owner_user_id: people.ben.id,
+  });
+
+  // Roles changed in both callers' RLS views.
+  const annaMe = await api("/api/me", { token: tokenFor(people.anna.id) });
+  assert.equal(
+    annaMe.body.memberships.find((m) => m.organization_id === orgId).role,
+    "admin",
+  );
+  const benMe = await api("/api/me", { token: tokenFor(people.ben.id) });
+  assert.equal(
+    benMe.body.memberships.find((m) => m.organization_id === orgId).role,
+    "owner",
+  );
+
+  // Anna can no longer revoke or re-transfer; Ben can now manage roles.
+  assert.equal(
+    (
+      await api(`/api/organizations/${orgId}/members/${people.ben.id}`, {
+        token: tokenFor(people.anna.id),
+        method: "DELETE",
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await api(url(orgId, people.cara.id), { token: tokenFor(people.anna.id), method: "POST" })).status,
+    403,
+  );
+  const demoteAnna = await api(`/api/organizations/${orgId}/members/${people.anna.id}`, {
+    token: tokenFor(people.ben.id),
+    method: "PATCH",
+    body: { role: "member" },
+  });
+  assert.equal(demoteAnna.status, 200);
+
+  // Both remain active members and see the audited transfer.
+  const audit = await api(`/api/organizations/${orgId}/audit`, {
+    token: tokenFor(people.anna.id),
+  });
+  assert.ok(
+    audit.body.events.some(
+      (e) =>
+        e.action === "ownership_transferred" &&
+        e.actor_user_id === people.anna.id &&
+        e.subject_user_id === people.ben.id &&
+        e.details.previous_owner_new_role === "admin",
+    ),
+  );
+});

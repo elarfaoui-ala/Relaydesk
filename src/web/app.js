@@ -321,11 +321,38 @@ function renderRoster(myRole) {
       actionWrap.append(revokeBtn);
     }
 
-    if (!view.canChangeRole && !view.canRevoke) {
+    if (view.canTransferOwnership) {
+      const transferBtn = el("button", {
+        type: "button",
+        className: "secondary small",
+        text: "Transfer ownership",
+      });
+      transferBtn.addEventListener("click", () => {
+        if (
+          !window.confirm(
+            `Transfer ownership of this organization to ${view.email}? You will become an admin.`,
+          )
+        ) {
+          return;
+        }
+        runAction(async () => {
+          await apiFetch(
+            `/api/organizations/${encodeURIComponent(state.selectedOrgId)}/members/${encodeURIComponent(view.userId)}/transfer-ownership`,
+            { method: "POST" },
+          );
+          await enterWorkspace(
+            `Ownership transferred to ${view.email}. Your role is now admin.`,
+          );
+        });
+      });
+      actionWrap.append(transferBtn);
+    }
+
+    if (!view.canChangeRole && !view.canRevoke && !view.canTransferOwnership) {
       actionWrap.append(
         el("span", {
           className: "muted small-text",
-          text: myRole === "owner" && view.role === "owner" ? "Protected owner" : "-",
+          text: view.role === "owner" ? "Current owner" : "-",
         }),
       );
     }

@@ -65,6 +65,23 @@ web UI that never becomes an authorization boundary of its own.
 - Dev-token sign-in form appears only when `/api/public-config` reports
   `devAuthEnabled: true` (`RELAYDESK_DEV_AUTH=true`)
 
+## Sixth slice: owner transfer (`sql/005_owner_transfer.sql`)
+
+- `transfer_ownership(organization_id, target_user_id)`: active `owner` only;
+  moves an **active** `admin`/`member` to `owner` and demotes the caller to `admin`
+  in a single transaction (`accepted_at` preserved)
+- Partial unique index `memberships_single_active_owner_idx` enforces **at most
+  one active owner per organization** at the database level (even for privileged SQL)
+- Organization row lock (`FOR UPDATE`) before the owner check serializes concurrent
+  transfers: simultaneous calls produce exactly one winner; losers fail with
+  `42501` and roll back without side effects
+- Self-transfer (`400`) and non-active targets (`invited`, `revoked`, non-members;
+  `400`) are rejected; non-owners get `403` (no org-existence oracle)
+- Writes an `ownership_transferred` audit event in the same transaction; former
+  owner retains `admin` read access until changed by the new owner
+- Web UI shows **Transfer ownership** on active non-owner roster rows for owners
+  (with confirmation), then reloads so former-owner controls disappear immediately
+
 ### Endpoints and static routes
 
 | Method | Path | Purpose | Auth |
@@ -79,17 +96,18 @@ web UI that never becomes an authorization boundary of its own.
 | `POST` | `/api/invitations/:membershipId/accept` | Invited user accepts their own invitation | Bearer |
 | `PATCH` | `/api/organizations/:orgId/members/:userId` | Owner changes role `{ role }` (`admin`/`member`) | Bearer |
 | `DELETE` | `/api/organizations/:orgId/members/:userId` | Owner revokes member or pending invitation | Bearer |
+| `POST` | `/api/organizations/:orgId/members/:userId/transfer-ownership` | Owner transfers ownership to active `userId` (caller becomes `admin`) | Bearer |
 | `GET` | `/api/organizations/:orgId/audit` | Organization audit events (active members only) | Bearer |
 | `GET` | `/api/dev/token?sub=<uuid>` | Dev-only token minting (`RELAYDESK_DEV_AUTH=true`) | Dev mode only |
 
-45 automated tests in `tests/`:
-- 20 PostgreSQL RLS/RPC tests (`tests/rls.test.mjs`)
-- 12 HTTP + PostgreSQL integration tests (`tests/api.test.mjs`)
+50 automated tests in `tests/`:
+- 24 PostgreSQL RLS/RPC tests (`tests/rls.test.mjs`)
+- 13 HTTP + PostgreSQL integration tests (`tests/api.test.mjs`)
 - 7 JWT/bearer unit tests (`tests/auth.test.mjs`)
 - 6 pure UI view-model unit tests (`tests/view-model.test.mjs`)
 
 Next slices: user provisioning and external identity verification (JWKS/IdP),
-plus owner transfer rules.
+plus an explicit self-leave flow (requiring owners to transfer ownership first).
 
 ## Local verification
 
@@ -102,7 +120,7 @@ docker compose up -d
 Apply all migrations in order:
 
 ```bash
-for f in sql/001_init.sql sql/002_membership_write_rpcs.sql sql/003_role_boundaries_audit.sql sql/004_roster_read_rpc.sql; do
+for f in sql/001_init.sql sql/002_membership_write_rpcs.sql sql/003_role_boundaries_audit.sql sql/004_roster_read_rpc.sql sql/005_owner_transfer.sql; do
   docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f /dev/stdin < "$f"
 done
 ```
@@ -114,7 +132,8 @@ $files = @(
   "sql/001_init.sql",
   "sql/002_membership_write_rpcs.sql",
   "sql/003_role_boundaries_audit.sql",
-  "sql/004_roster_read_rpc.sql"
+  "sql/004_roster_read_rpc.sql",
+  "sql/005_owner_transfer.sql"
 )
 foreach ($f in $files) {
   Get-Content $f -Raw | docker compose exec -T postgres psql -U postgres -d relaydesk -v ON_ERROR_STOP=1
@@ -182,6 +201,11 @@ Then open **http://127.0.0.1:8090/**:
    an entry to the append-only audit log.
 4. Click **Refresh** in Tab 2 after a revocation: the organization immediately
    disappears from Bob's active list and roster/audit access returns empty sets.
+5. To try **owner transfer**, re-invite Bob (revoked users can be re-invited) and
+   have him accept again. In Tab 1 click **Transfer ownership** on Bob's row and
+   confirm: Bob becomes `owner` and Alice becomes `admin` (owner-only buttons
+   disappear in Tab 1 on reload, and `ownership_transferred` appears in the audit
+   log). Bob can then transfer ownership back to Alice (now an active `admin`).
 
 On bash, use `openssl rand -base64 32` for the secret.
 
@@ -202,7 +226,7 @@ Invoke-RestMethod -Headers $headers -Uri "http://127.0.0.1:8090/api/me"
 ## Repository layout
 
 ```text
-sql/         schema, RLS policies, write RPCs, and roster read RPC
+sql/         schema, RLS policies, write RPCs, roster read, owner transfer
 src/         HTTP API (auth, per-request transaction helper, server, CLI entry)
 src/web/     zero-build static web UI (HTML, CSS, DOM app, pure view-model)
 tests/       JWT unit tests, PostgreSQL RLS/RPC and HTTP tests, view-model tests
@@ -214,3 +238,4 @@ docs/adr/    architecture decision records
 - [ADR 0003](docs/adr/0003-role-boundaries-audit-log.md) -> audit log and role boundaries
 - [ADR 0004](docs/adr/0004-http-identity-boundary.md) -> HTTP identity and transaction-local RLS context
 - [ADR 0005](docs/adr/0005-web-ui-and-roster-boundary.md) -> same-origin web UI and roster read boundary
+- [ADR 0006](docs/adr/0006-owner-transfer-and-single-owner-invariant.md) -> atomic owner transfer and single-active-owner invariant

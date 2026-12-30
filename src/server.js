@@ -196,6 +196,21 @@ export function createApiServer({
       return true;
     }
 
+    if (
+      (match = /^\/api\/organizations\/([^/]+)\/members\/([^/]+)\/transfer-ownership$/.exec(pathname)) &&
+      req.method === "POST"
+    ) {
+      const orgId = requireUuidParam(match[1]);
+      const targetUserId = requireUuidParam(match[2]);
+      await run((c) => c.query("SELECT transfer_ownership($1, $2)", [orgId, targetUserId]));
+      sendJson(res, 200, {
+        organization_id: orgId,
+        previous_owner_user_id: subject,
+        owner_user_id: targetUserId,
+      });
+      return true;
+    }
+
     if ((match = /^\/api\/organizations\/([^/]+)\/members\/([^/]+)$/.exec(pathname))) {
       const orgId = requireUuidParam(match[1]);
       const targetUserId = requireUuidParam(match[2]);

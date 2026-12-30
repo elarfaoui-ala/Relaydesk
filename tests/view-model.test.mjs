@@ -85,22 +85,27 @@ test("memberRowView only offers role changes and revocation where RPC rules allo
   // Owner actor rules.
   assert.equal(memberRowView(ownerTarget, "owner").canChangeRole, false);
   assert.equal(memberRowView(ownerTarget, "owner").canRevoke, false);
+  assert.equal(memberRowView(ownerTarget, "owner").canTransferOwnership, false);
   assert.deepEqual(memberRowView(memberTarget, "owner").nextRoles, ["admin"]);
   assert.equal(memberRowView(memberTarget, "owner").canChangeRole, true);
   assert.equal(memberRowView(memberTarget, "owner").canRevoke, true);
+  assert.equal(memberRowView(memberTarget, "owner").canTransferOwnership, true);
   assert.deepEqual(memberRowView(adminTarget, "owner").nextRoles, ["member"]);
   assert.equal(memberRowView(adminTarget, "owner").revokeLabel, "Revoke access");
+  assert.equal(memberRowView(adminTarget, "owner").canTransferOwnership, true);
 
-  // Invited rows can only have invitations cancelled, never role-changed.
+  // Invited rows can only have invitations cancelled, never role-changed or transferred to.
   const invited = memberRowView(invitedTarget, "owner");
   assert.equal(invited.canChangeRole, false);
   assert.equal(invited.canRevoke, true);
+  assert.equal(invited.canTransferOwnership, false);
   assert.equal(invited.revokeLabel, "Cancel invite");
 
   // Revoked rows have no actions.
   const revoked = memberRowView(revokedTarget, "owner");
   assert.equal(revoked.canChangeRole, false);
   assert.equal(revoked.canRevoke, false);
+  assert.equal(revoked.canTransferOwnership, false);
 
   // Non-owner viewers (admin or member) never see owner controls.
   for (const viewerRole of ["admin", "member", null]) {
@@ -108,6 +113,7 @@ test("memberRowView only offers role changes and revocation where RPC rules allo
       const row = memberRowView(target, viewerRole);
       assert.equal(row.canChangeRole, false);
       assert.equal(row.canRevoke, false);
+      assert.equal(row.canTransferOwnership, false);
       assert.deepEqual(row.nextRoles, []);
     }
   }
@@ -150,6 +156,10 @@ test("auditEventView summarizes all audit actions and falls back safely for unkn
   assert.match(
     auditEventView(ev("member_revoked", U.anna, U.ben, {}), members).summary,
     /revoked Ben \(ben@example\.com\)'s access$/,
+  );
+  assert.equal(
+    auditEventView(ev("ownership_transferred", U.anna, U.ben, { previous_owner_new_role: "admin" }), members).summary,
+    "Anna (anna@example.com) transferred ownership to Ben (ben@example.com) (former owner is now admin)",
   );
 
   const unknown = auditEventView(ev("unexpected_action", U.cara, U.ben), members);

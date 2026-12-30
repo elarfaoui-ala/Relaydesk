@@ -34,7 +34,7 @@ jobs:
       - name: Apply schema
         env:
           PGPASSWORD: postgres
-        run: psql -h 127.0.0.1 -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f sql/001_init.sql -f sql/002_membership_write_rpcs.sql -f sql/003_role_boundaries_audit.sql -f sql/004_roster_read_rpc.sql
+        run: psql -h 127.0.0.1 -U postgres -d relaydesk -v ON_ERROR_STOP=1 -f sql/001_init.sql -f sql/002_membership_write_rpcs.sql -f sql/003_role_boundaries_audit.sql -f sql/004_roster_read_rpc.sql -f sql/005_owner_transfer.sql
       - name: Install dependencies
         run: npm ci
       - name: Run RLS, RPC, API, and view-model tests

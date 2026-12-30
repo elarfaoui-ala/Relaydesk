@@ -710,3 +710,257 @@ test("list_organization_members enforces active membership without widening memb
     expectErrorCode("42501"),
   );
 });
+
+async function acceptAs(userId, membershipId) {
+  await asUser(app, userId, (c) => c.query("SELECT accept_invitation($1)", [membershipId]));
+}
+
+test("transfer_ownership atomically moves ownership to an active member and demotes previous owner to admin", async () => {
+  const orgId = await createOrgAs(ids.alice, "Transfer Happy Org");
+  await acceptAs(ids.bob, await inviteAs(ids.alice, orgId, "bob@example.com", "member"));
+  await acceptAs(ids.carol, await inviteAs(ids.alice, orgId, "carol@example.com", "admin"));
+
+  const originalAccepted = (
+    await admin.query(
+      "SELECT accepted_at FROM memberships WHERE organization_id = $1 AND user_id = $2",
+      [orgId, ids.alice],
+    )
+  ).rows[0].accepted_at;
+
+  await asUser(app, ids.alice, (c) =>
+    c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.bob]),
+  );
+
+  const memberships = await admin.query(
+    "SELECT user_id, role, status, accepted_at, revoked_at FROM memberships WHERE organization_id = $1 ORDER BY user_id",
+    [orgId],
+  );
+  const byUser = new Map(memberships.rows.map((m) => [m.user_id, m]));
+  assert.equal(byUser.get(ids.alice).role, "admin");
+  assert.equal(byUser.get(ids.alice).status, "active");
+  assert.equal(byUser.get(ids.bob).role, "owner");
+  assert.equal(byUser.get(ids.bob).status, "active");
+  assert.equal(byUser.get(ids.carol).role, "admin");
+  assert.equal(String(byUser.get(ids.alice).accepted_at), String(originalAccepted));
+
+  const activeOwnerCount = await admin.query(
+    "SELECT count(*)::int AS n FROM memberships WHERE organization_id = $1 AND role = 'owner' AND status = 'active'",
+    [orgId],
+  );
+  assert.equal(activeOwnerCount.rows[0].n, 1);
+
+  const transferAudit = await admin.query(
+    "SELECT actor_user_id, subject_user_id, action, details FROM organization_audit_log WHERE organization_id = $1 AND action = 'ownership_transferred'",
+    [orgId],
+  );
+  assert.deepEqual(transferAudit.rows, [
+    {
+      actor_user_id: ids.alice,
+      subject_user_id: ids.bob,
+      action: "ownership_transferred",
+      details: { previous_owner_new_role: "admin" },
+    },
+  ]);
+
+  // Former owner Alice stays an active member with read access, but loses every owner-only power.
+  const aliceOrg = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT id FROM organizations WHERE id = $1", [orgId]),
+  );
+  assert.equal(aliceOrg.rowCount, 1);
+  const aliceRoster = await asUser(app, ids.alice, (c) =>
+    c.query("SELECT * FROM list_organization_members($1)", [orgId]),
+  );
+  assert.equal(aliceRoster.rowCount, 3);
+  assert.ok((await auditActions(ids.alice, orgId)).includes("ownership_transferred"));
+
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT invite_member($1, $2, $3)", [orgId, "dave@example.com", "member"]),
+    ),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT change_membership_role($1, $2, $3)", [orgId, ids.carol, "member"]),
+    ),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT revoke_membership($1, $2)", [orgId, ids.carol]),
+    ),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) =>
+      c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.carol]),
+    ),
+    expectErrorCode("42501"),
+  );
+
+  // New owner Bob immediately holds owner powers, and can transfer ownership back.
+  await asUser(app, ids.bob, (c) =>
+    c.query("SELECT change_membership_role($1, $2, $3)", [orgId, ids.carol, "member"]),
+  );
+  await asUser(app, ids.bob, (c) =>
+    c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.alice]),
+  );
+  const afterReturn = await admin.query(
+    "SELECT user_id, role, accepted_at FROM memberships WHERE organization_id = $1 AND user_id IN ($2, $3) ORDER BY user_id",
+    [orgId, ids.alice, ids.bob],
+  );
+  assert.deepEqual(
+    afterReturn.rows.map((r) => [r.user_id, r.role]),
+    [
+      [ids.alice, "owner"],
+      [ids.bob, "admin"],
+    ],
+  );
+  assert.equal(String(afterReturn.rows[0].accepted_at), String(originalAccepted));
+});
+
+test("transfer_ownership rejects unauthorized actors and invalid targets without side effects", async () => {
+  const orgId = await createOrgAs(ids.alice, "Transfer Boundary Org");
+  await acceptAs(ids.bob, await inviteAs(ids.alice, orgId, "bob@example.com", "member"));
+  await inviteAs(ids.alice, orgId, "carol@example.com", "member"); // stays invited
+
+  const unknownOrg = "99999999-9999-9999-9999-999999999999";
+
+  // Non-owners (member, invited, outsider), missing identity, and nonexistent org for non-owner.
+  await assert.rejects(
+    asUser(app, ids.bob, (c) => c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.alice])),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.carol, (c) => c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.alice])),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.dave, (c) => c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.alice])),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, null, (c) => c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.bob])),
+    expectErrorCode("42501"),
+  );
+  await assert.rejects(
+    asUser(app, ids.dave, (c) =>
+      c.query("SELECT transfer_ownership($1, $2)", [unknownOrg, ids.bob]),
+    ),
+    expectErrorCode("42501"),
+  );
+
+  // Owner targeting self, invited member, outsider, nonexistent user -> 22023.
+  for (const target of [ids.alice, ids.carol, ids.dave, unknownOrg]) {
+    await assert.rejects(
+      asUser(app, ids.alice, (c) => c.query("SELECT transfer_ownership($1, $2)", [orgId, target])),
+      expectErrorCode("22023"),
+    );
+  }
+
+  // Revoke Carol's invitation; revoked targets are also rejected.
+  await asUser(app, ids.alice, (c) =>
+    c.query("SELECT revoke_membership($1, $2)", [orgId, ids.carol]),
+  );
+  await assert.rejects(
+    asUser(app, ids.alice, (c) => c.query("SELECT transfer_ownership($1, $2)", [orgId, ids.carol])),
+    expectErrorCode("22023"),
+  );
+
+  const roles = await admin.query(
+    "SELECT user_id, role, status FROM memberships WHERE organization_id = $1 AND (role = 'owner' OR user_id = $2) ORDER BY user_id",
+    [orgId, ids.bob],
+  );
+  assert.deepEqual(roles.rows, [
+    { user_id: ids.alice, role: "owner", status: "active" },
+    { user_id: ids.bob, role: "member", status: "active" },
+  ]);
+
+  const failedAudits = await admin.query(
+    "SELECT count(*)::int AS n FROM organization_audit_log WHERE organization_id = $1 AND action = 'ownership_transferred'",
+    [orgId],
+  );
+  assert.equal(failedAudits.rows[0].n, 0, "failed transfers must not write audit rows");
+});
+
+test("concurrent transfer_ownership calls serialize to one winner and roll back losers cleanly", async () => {
+  const appUrl =
+    process.env.APP_DATABASE_URL ?? "postgres://relaydesk_app:relaydesk_app@127.0.0.1:5433/relaydesk";
+
+  for (let round = 0; round < 3; round += 1) {
+    const orgId = await createOrgAs(ids.alice, `Concurrent Transfer Org ${round}`);
+    await acceptAs(ids.bob, await inviteAs(ids.alice, orgId, "bob@example.com", "member"));
+    await acceptAs(ids.carol, await inviteAs(ids.alice, orgId, "carol@example.com", "member"));
+
+    const clients = [new Client({ connectionString: appUrl }), new Client({ connectionString: appUrl })];
+    await Promise.all(clients.map((c) => c.connect()));
+
+    async function tryTransferOn(client, targetId) {
+      await client.query("BEGIN");
+      try {
+        await client.query("SELECT set_config('app.current_user', $1, true)", [ids.alice]);
+        await client.query("SELECT transfer_ownership($1, $2)", [orgId, targetId]);
+        await client.query("COMMIT");
+        return { ok: true, targetId };
+      } catch (err) {
+        await client.query("ROLLBACK");
+        return { ok: false, targetId, code: err.code };
+      }
+    }
+
+    try {
+      const results = await Promise.all([
+        tryTransferOn(clients[0], ids.bob),
+        tryTransferOn(clients[1], ids.carol),
+      ]);
+      const winners = results.filter((r) => r.ok);
+      const losers = results.filter((r) => !r.ok);
+      assert.equal(winners.length, 1, JSON.stringify(results));
+      assert.equal(losers.length, 1);
+      assert.equal(losers[0].code, "42501", "losing transfer must see actor is no longer owner");
+
+      const winner = winners[0].targetId;
+      const loserTarget = winner === ids.bob ? ids.carol : ids.bob;
+
+      const state = await admin.query(
+        "SELECT user_id, role, status FROM memberships WHERE organization_id = $1 ORDER BY user_id",
+        [orgId],
+      );
+      const byUser = new Map(state.rows.map((m) => [m.user_id, m]));
+      assert.equal(byUser.get(ids.alice).role, "admin");
+      assert.equal(byUser.get(winner).role, "owner");
+      assert.equal(byUser.get(loserTarget).role, "member", "loser target must be untouched");
+      assert.equal([...byUser.values()].filter((m) => m.role === "owner").length, 1);
+
+      const audits = await admin.query(
+        "SELECT actor_user_id, subject_user_id FROM organization_audit_log WHERE organization_id = $1 AND action = 'ownership_transferred'",
+        [orgId],
+      );
+      assert.deepEqual(audits.rows, [{ actor_user_id: ids.alice, subject_user_id: winner }]);
+    } finally {
+      await Promise.all(clients.map((c) => c.end()));
+    }
+  }
+});
+
+test("database enforces at most one active owner even for privileged SQL writes and revokes PUBLIC EXECUTE", async () => {
+  const orgId = await createOrgAs(ids.alice, "Single Owner Index Org");
+  await admin.query(
+    `INSERT INTO memberships (organization_id, user_id, role, status, accepted_at)
+     VALUES ($1, $2, 'member', 'active', now())`,
+    [orgId, ids.bob],
+  );
+
+  await assert.rejects(
+    admin.query("UPDATE memberships SET role = 'owner' WHERE organization_id = $1 AND user_id = $2", [
+      orgId,
+      ids.bob,
+    ]),
+    expectErrorCode("23505"),
+  );
+
+  const priv = await admin.query(
+    "SELECT has_function_privilege('public', 'transfer_ownership(uuid, uuid)', 'EXECUTE') AS public_exec",
+  );
+  assert.equal(priv.rows[0].public_exec, false);
+});
